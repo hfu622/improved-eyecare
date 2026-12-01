@@ -25,7 +25,6 @@ Improved EyeCare 是面向 Windows 桌面版 Microsoft Word 的 VBA 加载项。
 
 - `Ctrl+S` 和 `F12` 使用 Word 原有的保存命令。写入文件时，加载项会移除临时护眼色，保存后再恢复屏幕显示。通过 Word 自动化接口保存时，护眼色会在 Word 空闲后恢复。
 - 原本带有页面颜色、图片或渐变背景的文档会保留自身背景。只读文档和受保护视图中的文档保持原有显示。
-- 已在 Windows 桌面版 Word 16.0.17932 上使用本地 DOCX 文件进行测试。OneDrive 自动保存未纳入测试范围。
 
 如需卸载，请关闭 Word，再从 Word 的启动文件夹移除 `EyeCare.dotm`。
 
