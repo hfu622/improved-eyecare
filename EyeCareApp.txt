@@ -1,0 +1,21 @@
+Option Explicit
+
+Public WithEvents App As Word.Application
+
+Private Sub App_DocumentOpen(ByVal Doc As Document)
+    EyeCare_DocumentOpened Doc
+End Sub
+
+Private Sub App_NewDocument(ByVal Doc As Document)
+    EyeCare_DocumentCreated Doc
+End Sub
+
+Private Sub App_DocumentBeforeSave(ByVal Doc As Document, SaveAsUI As Boolean, Cancel As Boolean)
+    EyeCare_BeforeSave Doc, Cancel
+End Sub
+
+Private Sub App_WindowActivate(ByVal Doc As Document, ByVal Wn As Window)
+    EyeCare_DocumentAvailable Doc
+End Sub
+
+' Document, window, and save events update the tint. Word handles caret movement.

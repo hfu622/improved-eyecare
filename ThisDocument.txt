@@ -1,0 +1,4 @@
+Option Explicit
+
+' The Ribbon can load before the template's document module is ready.
+' Keep application-level event handlers in EyeCareApp.

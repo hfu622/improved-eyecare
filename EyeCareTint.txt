@@ -1,0 +1,14 @@
+Option Explicit
+
+' Track earlier tints so saving can remove a tint restored by Undo.
+Public Doc As Word.Document
+Private mColors As New Collection
+
+Public Sub RememberColor(ByVal rgbColor As Long)
+    If Not HasColor(rgbColor) Then mColors.Add True, "RGB" & CStr(rgbColor)
+End Sub
+
+Public Function HasColor(ByVal rgbColor As Long) As Boolean
+    On Error Resume Next
+    HasColor = mColors("RGB" & CStr(rgbColor))
+End Function

@@ -1,0 +1,10 @@
+# Store text files with LF line endings.
+* text=auto eol=lf
+
+# Preserve the bytes of Word packages and other binary files.
+*.dotm binary
+*.docx binary
+*.doc  binary
+*.png  binary
+*.jpg  binary
+*.ico  binary

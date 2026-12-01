@@ -1,0 +1,541 @@
+Option Explicit
+
+Private Const APPNAME As String = "EyeCare"
+Private Const SECNAME As String = "Config"
+Private Const KEYNAME As String = "Enabled"
+Private Const COLOR_KEY As String = "ColorRGB"
+Private Const AUTO_OPEN_KEY As String = "AutoOpenDocx"
+' Word stores color values in BGR order. This is RGB(255, 242, 226) or #FFF2E2.
+Private Const DEFAULT_COLOR As Long = &HE2F2FF
+
+Private mRibbon As Object
+Private mApp As EyeCareApp
+Private mColor As Long
+Private mColored As Collection
+Private mPending As Collection
+Private mOpened As Collection
+Private mSaving As Boolean
+Private mChangedBgView As Boolean
+Private mExporting As Boolean
+
+Public Property Get EyeCare_IsOn() As Boolean
+    EyeCare_IsOn = (GetSetting(APPNAME, SECNAME, KEYNAME, "1") = "1")
+End Property
+
+Public Sub EyeCare_Init(ribbon As Object)
+    Dim Doc As Document
+
+    EyeCare_Start
+    ' When Word starts from a DOCX, the first document can open before the Ribbon loads.
+    For Each Doc In Application.Documents
+        EyeCare_DocumentAvailable Doc
+    Next Doc
+    Set mRibbon = ribbon
+End Sub
+
+Private Sub EyeCare_Start()
+    If Not mApp Is Nothing Then Exit Sub
+
+    Set mColored = New Collection
+    Set mPending = New Collection
+    Set mOpened = New Collection
+    If Not EyeCare_ParseColor(GetSetting(APPNAME, SECNAME, COLOR_KEY), mColor) Then
+        mColor = DEFAULT_COLOR
+    End If
+    Set mApp = New EyeCareApp
+    Set mApp.App = Application
+End Sub
+
+Public Sub EyeCare_GetPressed(control As Object, ByRef returnValue As Variant)
+    returnValue = EyeCare_IsOn
+End Sub
+
+Public Sub EyeCare_OnToggle(control As Object, pressed As Boolean)
+    EyeCare_SetState pressed
+End Sub
+
+Public Sub EyeCare_GetColorText(control As Object, ByRef returnValue As Variant)
+    returnValue = "#" & Right$("0" & Hex$(mColor And &HFF&), 2) & _
+                  Right$("0" & Hex$((mColor \ 256) And &HFF&), 2) & _
+                  Right$("0" & Hex$(mColor \ 65536), 2)
+End Sub
+
+Public Sub EyeCare_OnColorChange(control As Object, text As String)
+    If Not EyeCare_SetRGB(text) Then
+        MsgBox "请输入六位十六进制颜色（#FFF2E2）或三个 0 到 255 的 RGB 整数（255, 242, 226）。", vbExclamation, "护眼颜色"
+        If Not mRibbon Is Nothing Then mRibbon.InvalidateControl "EyeCareRGB"
+    End If
+End Sub
+
+Public Function EyeCare_SetRGB(ByVal text As String) As Boolean
+    Dim rgbColor As Long
+    If Not EyeCare_ParseColor(text, rgbColor) Then Exit Function
+    EyeCare_Start
+
+    SaveSetting APPNAME, SECNAME, COLOR_KEY, EyeCare_FormatRGB(rgbColor)
+    If rgbColor <> mColor Then
+        mColor = rgbColor
+        If EyeCare_IsOn Then EyeCare_ApplyOpenDocuments
+    End If
+    If Not mRibbon Is Nothing Then mRibbon.InvalidateControl "EyeCareRGB"
+    EyeCare_SetRGB = True
+End Function
+
+Private Function EyeCare_ParseColor(ByVal text As String, ByRef rgbColor As Long) As Boolean
+    text = Trim$(Replace(Replace(text, "，", ","), "　", " "))
+    If InStr(text, ",") > 0 Then
+        EyeCare_ParseColor = EyeCare_ParseRGB(text, rgbColor)
+        Exit Function
+    End If
+
+    If Left$(text, 1) = "#" Then text = Mid$(text, 2)
+    text = UCase$(text)
+    If Len(text) <> 6 Or text Like "*[!0-9A-F]*" Then Exit Function
+    rgbColor = RGB(CLng("&H" & Left$(text, 2)), CLng("&H" & Mid$(text, 3, 2)), CLng("&H" & Right$(text, 2)))
+    EyeCare_ParseColor = True
+End Function
+
+Private Function EyeCare_ParseRGB(ByVal text As String, ByRef rgbColor As Long) As Boolean
+    Dim parts() As String
+    Dim component As String
+    Dim channels(0 To 2) As Long
+    Dim i As Long
+
+    parts = Split(text, ",")
+    If UBound(parts) <> 2 Then Exit Function
+    For i = 0 To 2
+        component = Trim$(parts(i))
+        If Len(component) = 0 Or Len(component) > 3 Or component Like "*[!0-9]*" Then Exit Function
+        channels(i) = CLng(component)
+        If channels(i) > 255 Then Exit Function
+    Next i
+    rgbColor = RGB(channels(0), channels(1), channels(2))
+    EyeCare_ParseRGB = True
+End Function
+
+Private Function EyeCare_FormatRGB(ByVal rgbColor As Long) As String
+    EyeCare_FormatRGB = (rgbColor And &HFF&) & ", " & ((rgbColor \ 256) And &HFF&) & ", " & (rgbColor \ 65536)
+End Function
+
+Public Function EyeCare_AutoOpenEnabled() As Boolean
+    EyeCare_AutoOpenEnabled = (GetSetting(APPNAME, SECNAME, AUTO_OPEN_KEY, "0") = "1")
+End Function
+
+Public Sub EyeCare_GetAutoOpen(control As Object, ByRef returnValue As Variant)
+    returnValue = EyeCare_AutoOpenEnabled
+End Sub
+
+Public Sub EyeCare_OnAutoOpen(control As Object, pressed As Boolean)
+    EyeCare_SetAutoOpen pressed
+End Sub
+
+Public Sub EyeCare_SetAutoOpen(ByVal enabled As Boolean)
+    If enabled Then
+        SaveSetting APPNAME, SECNAME, AUTO_OPEN_KEY, "1"
+        If Application.Documents.Count > 0 Then
+            If EyeCare_IsDocx(ActiveDocument) Then EyeCare_SetState True
+        End If
+    Else
+        SaveSetting APPNAME, SECNAME, AUTO_OPEN_KEY, "0"
+    End If
+    If Not mRibbon Is Nothing Then mRibbon.InvalidateControl "EyeCareAutoOpen"
+End Sub
+
+Public Sub EyeCare_DocumentOpened(ByVal Doc As Document)
+    EyeCare_PruneClosed
+    EyeCare_DocumentAvailable Doc
+End Sub
+
+Public Sub EyeCare_DocumentCreated(ByVal Doc As Document)
+    EyeCare_PruneClosed
+    If EyeCare_IndexOf(mOpened, Doc) = 0 Then mOpened.Add Doc
+    EyeCare_Apply Doc
+End Sub
+
+Public Sub EyeCare_DocumentAvailable(ByVal Doc As Document)
+    If mExporting Then Exit Sub
+    If EyeCare_IndexOf(mOpened, Doc) = 0 And EyeCare_IsDocx(Doc) Then
+        ' Window activation also picks up documents opened before the Ribbon loaded.
+        ' Auto-enable once per open document so the user can turn it off afterward.
+        mOpened.Add Doc
+        If Not EyeCare_IsOn And EyeCare_AutoOpenEnabled Then
+            EyeCare_SetState True
+            Exit Sub
+        End If
+    End If
+    EyeCare_Apply Doc
+End Sub
+
+Private Function EyeCare_IsDocx(ByVal Doc As Document) As Boolean
+    On Error GoTo unavailable
+    If Len(Doc.Path) = 0 Then Exit Function
+    If LCase$(Right$(Doc.Name, 5)) = ".docx" Then
+        EyeCare_IsDocx = True
+    Else
+        EyeCare_IsDocx = (Doc.SaveFormat = wdFormatXMLDocument Or Doc.SaveFormat = wdFormatStrictOpenXMLDocument)
+    End If
+unavailable:
+End Function
+
+Public Sub EyeCare_OnCleanCopy(control As Object)
+    EyeCare_CleanCopy
+End Sub
+
+Public Sub EyeCare_Toggle()
+    EyeCare_SetState Not EyeCare_IsOn
+End Sub
+
+Private Sub EyeCare_SetState(ByVal enabled As Boolean)
+    EyeCare_Start
+    If enabled Then
+        SaveSetting APPNAME, SECNAME, KEYNAME, "1"
+        EyeCare_ApplyOpenDocuments
+    Else
+        SaveSetting APPNAME, SECNAME, KEYNAME, "0"
+        EyeCare_ClearDisplay
+    End If
+    If Not mRibbon Is Nothing Then mRibbon.Invalidate
+End Sub
+
+Private Sub EyeCare_ApplyOpenDocuments()
+    Dim Doc As Document
+    For Each Doc In Application.Documents
+        EyeCare_Apply Doc
+    Next Doc
+End Sub
+
+Private Function EyeCare_IndexOf(ByVal items As Collection, ByVal Doc As Document) As Long
+    Dim i As Long
+    Dim item As Document
+    For i = 1 To items.Count
+        Set item = items(i)
+        If item Is Doc Then
+            EyeCare_IndexOf = i
+            Exit Function
+        End If
+    Next i
+End Function
+
+Private Function EyeCare_TintIndex(ByVal Doc As Document) As Long
+    Dim i As Long
+    Dim tint As EyeCareTint
+    For i = 1 To mColored.Count
+        Set tint = mColored(i)
+        If tint.Doc Is Doc Then
+            EyeCare_TintIndex = i
+            Exit Function
+        End If
+    Next i
+End Function
+
+Private Function EyeCare_HasTint(ByVal Doc As Document, ByVal tint As EyeCareTint) As Boolean
+    With Doc.Background.Fill
+        If .Visible = msoTrue Then
+            If .Type = msoFillSolid And .Transparency = 0 Then
+                EyeCare_HasTint = tint.HasColor(.ForeColor.RGB)
+            End If
+        End If
+    End With
+End Function
+
+Public Sub EyeCare_Apply(ByVal Doc As Document)
+    Dim owned As Long
+    Dim wasSaved As Boolean
+    Dim tint As EyeCareTint
+
+    If mApp Is Nothing Or mExporting Then Exit Sub
+    If Not EyeCare_IsOn Then Exit Sub
+    On Error GoTo unavailable
+    If Doc.ReadOnly Then Exit Sub
+    If EyeCare_IndexOf(mPending, Doc) <> 0 Then Exit Sub
+
+    ' Word can create a background object and mark the document dirty on the first read.
+    wasSaved = Doc.Saved
+    On Error GoTo done
+    owned = EyeCare_TintIndex(Doc)
+    If owned <> 0 Then Set tint = mColored(owned)
+    If Doc.Background.Fill.Visible = msoTrue Then
+        ' Preserve page colors, images, and gradients set by the document author.
+        If tint Is Nothing Then GoTo done
+        If Not EyeCare_HasTint(Doc, tint) Then GoTo done
+        If Doc.Background.Fill.ForeColor.RGB <> mColor Then
+            EyeCare_WriteTint Doc, True, mColor
+            tint.RememberColor mColor
+        End If
+    Else
+        EyeCare_WriteTint Doc, True, mColor
+        If tint Is Nothing Then
+            Set tint = New EyeCareTint
+            Set tint.Doc = Doc
+            mColored.Add tint
+        End If
+        tint.RememberColor mColor
+    End If
+
+    ' Print Layout background display requires an active document window.
+    If Not Doc.ActiveWindow.View.DisplayBackgrounds Then
+        Doc.ActiveWindow.View.DisplayBackgrounds = True
+        mChangedBgView = True
+    End If
+done:
+    On Error Resume Next
+    If Doc.Saved <> wasSaved Then Doc.Saved = wasSaved
+unavailable:
+End Sub
+
+Private Sub EyeCare_WriteTint(ByVal Doc As Document, ByVal showTint As Boolean, Optional ByVal rgbColor As Long = 0)
+    Dim wasSaved As Boolean
+    Dim failure As Long
+    Dim failureText As String
+
+    wasSaved = Doc.Saved
+    On Error GoTo failed
+    With Doc.Background.Fill
+        If showTint Then
+            .Visible = msoTrue
+            .Solid
+            .ForeColor.RGB = rgbColor
+        Else
+            .Visible = msoFalse
+        End If
+    End With
+    Doc.Saved = wasSaved
+    Exit Sub
+failed:
+    failure = Err.Number
+    failureText = Err.Description
+    On Error Resume Next
+    Doc.Saved = wasSaved
+    On Error GoTo 0
+    Err.Raise failure, "EyeCare", failureText
+End Sub
+
+Private Sub EyeCare_ClearDisplay()
+    Dim tint As EyeCareTint
+
+    On Error Resume Next
+    If Not mColored Is Nothing Then
+        For Each tint In mColored
+            EyeCare_ClearDoc tint
+        Next tint
+    End If
+    Set mPending = New Collection
+    If mChangedBgView And Application.Documents.Count > 0 Then
+        Application.ActiveWindow.View.DisplayBackgrounds = False
+        mChangedBgView = False
+    End If
+End Sub
+
+Private Sub EyeCare_ClearDoc(ByVal tint As EyeCareTint)
+    Dim Doc As Document
+    Dim wasSaved As Boolean
+    On Error GoTo unavailable
+    Set Doc = tint.Doc
+    wasSaved = Doc.Saved
+    On Error GoTo done
+    If EyeCare_HasTint(Doc, tint) Then EyeCare_WriteTint Doc, False
+done:
+    On Error Resume Next
+    If Doc.Saved <> wasSaved Then Doc.Saved = wasSaved
+unavailable:
+End Sub
+
+Public Sub EyeCare_PruneClosed()
+    Dim openDocs As New Collection
+    Dim Doc As Document
+    Dim tint As EyeCareTint
+    Dim i As Long
+
+    For Each Doc In Application.Documents
+        openDocs.Add Doc
+    Next Doc
+    For i = mColored.Count To 1 Step -1
+        Set tint = mColored(i)
+        If EyeCare_IndexOf(openDocs, tint.Doc) = 0 Then mColored.Remove i
+    Next i
+    For i = mOpened.Count To 1 Step -1
+        Set Doc = mOpened(i)
+        If EyeCare_IndexOf(openDocs, Doc) = 0 Then mOpened.Remove i
+    Next i
+End Sub
+
+' These Word command macros handle Ctrl+S and F12 and delegate the save to Word.
+Public Sub FileSave()
+    EyeCare_SaveCommand False
+End Sub
+
+Public Sub FileSaveAs()
+    EyeCare_SaveCommand True
+End Sub
+
+Private Sub EyeCare_SaveCommand(ByVal saveAs As Boolean)
+    Dim Doc As Document
+    Dim priorBackgroundSave As Boolean
+    Dim priorScreenUpdating As Boolean
+    Dim errorNumber As Long
+    Dim errorText As String
+
+    On Error GoTo failed
+    If Not mApp Is Nothing And Application.Documents.Count > 0 Then
+        Set Doc = ActiveDocument
+        If EyeCare_TintIndex(Doc) <> 0 And EyeCare_IsOn Then
+            priorBackgroundSave = Options.BackgroundSave
+            priorScreenUpdating = Application.ScreenUpdating
+            mSaving = True
+            Options.BackgroundSave = False
+            Application.ScreenUpdating = False
+        End If
+    End If
+
+    If saveAs Then
+        Dialogs(wdDialogFileSaveAs).Show
+    Else
+        WordBasic.FileSave
+    End If
+    GoTo finish
+failed:
+    errorNumber = Err.Number
+    errorText = Err.Description
+    Resume finish
+finish:
+    If mSaving Then
+        On Error Resume Next
+        EyeCare_RestoreDocument Doc
+        Options.BackgroundSave = priorBackgroundSave
+        Application.ScreenUpdating = priorScreenUpdating
+        mSaving = False
+        If mPending.Count > 0 Then EyeCare_ScheduleRestore 1
+        On Error GoTo 0
+    End If
+    ' Word raises error 102 when the user cancels a command.
+    If errorNumber <> 0 And errorNumber <> 102 Then
+        MsgBox errorText, vbExclamation, "Word"
+    End If
+End Sub
+
+Public Sub EyeCare_BeforeSave(ByVal Doc As Document, ByRef Cancel As Boolean)
+    Dim added As Boolean
+    Dim wasSaved As Boolean
+    Dim owned As Long
+    Dim tint As EyeCareTint
+
+    If Cancel Or mExporting Then Exit Sub
+    On Error GoTo failed
+    owned = EyeCare_TintIndex(Doc)
+    If owned = 0 Then Exit Sub
+    Set tint = mColored(owned)
+    wasSaved = Doc.Saved
+    If Not EyeCare_HasTint(Doc, tint) Then
+        If Doc.Saved <> wasSaved Then Doc.Saved = wasSaved
+        Exit Sub
+    End If
+
+    mPending.Add Doc
+    added = True
+    ' Automation and save-on-close also raise this event. Restore the tint once Word is idle.
+    If Not mSaving Then EyeCare_ScheduleRestore 0
+    EyeCare_WriteTint Doc, False
+    If Doc.Saved <> wasSaved Then Doc.Saved = wasSaved
+    Exit Sub
+failed:
+    If added Then mPending.Remove mPending.Count
+    Cancel = True
+    MsgBox "Word 未能移除临时护眼色，请关闭护眼模式后保存。", vbExclamation, "护眼模式"
+End Sub
+
+Private Sub EyeCare_ScheduleRestore(ByVal seconds As Long)
+    Application.OnTime Now + seconds / 86400#, "EyeCare_RestoreDocumentTint"
+End Sub
+
+Public Sub EyeCare_RestoreDocumentTint()
+    If mPending Is Nothing Then Exit Sub
+    If mPending.Count = 0 Then Exit Sub
+    If mSaving Or Application.BackgroundSavingStatus > 0 Then
+        EyeCare_ScheduleRestore 1
+    Else
+        EyeCare_RestorePending
+    End If
+End Sub
+
+Private Sub EyeCare_RestoreDocument(ByVal Doc As Document)
+    Dim i As Long
+    i = EyeCare_IndexOf(mPending, Doc)
+    If i = 0 Then Exit Sub
+    mPending.Remove i
+    EyeCare_Apply Doc
+End Sub
+
+Private Sub EyeCare_RestorePending()
+    Dim waiting As Collection
+    Dim Doc As Document
+
+    Set waiting = mPending
+    Set mPending = New Collection
+    On Error Resume Next
+    For Each Doc In Application.Documents
+        If EyeCare_IndexOf(waiting, Doc) <> 0 Then EyeCare_Apply Doc
+    Next Doc
+    EyeCare_PruneClosed
+End Sub
+
+Public Sub AutoExit()
+    EyeCare_ClearDisplay
+    Set mColored = Nothing
+    Set mPending = Nothing
+    Set mOpened = Nothing
+    Set mApp = Nothing
+    Set mRibbon = Nothing
+End Sub
+
+Public Sub EyeCare_CleanCopy()
+    Dim Doc As Document, copy As Document, stream As Object, files As Object
+    Dim tempPath As String, copyPath As String, baseName As String
+    Dim priorSecurity As Long, priorAlerts As Long, dot As Long
+    Dim message As String
+
+    If Application.Documents.Count = 0 Then Exit Sub
+    priorSecurity = Application.AutomationSecurity
+    priorAlerts = Application.DisplayAlerts
+    On Error GoTo failed
+    Set Doc = ActiveDocument
+    baseName = Doc.Name
+    dot = InStrRev(baseName, ".")
+    If dot > 0 Then baseName = Left$(baseName, dot - 1)
+    copyPath = CreateObject("WScript.Shell").SpecialFolders("Desktop") & "\" & baseName & "-白底.docx"
+    Set files = CreateObject("Scripting.FileSystemObject")
+    If files.FileExists(copyPath) Then
+        MsgBox "桌面上已有同名白底副本，请先移动或重命名该文件。", vbInformation, "护眼模式"
+        Exit Sub
+    End If
+
+    ' Use a full Flat OPC snapshot to preserve content, headers, footers, styles, and unsaved edits.
+    mExporting = True
+    tempPath = files.BuildPath(files.GetSpecialFolder(2), files.GetTempName & ".xml")
+    Set stream = CreateObject("ADODB.Stream")
+    stream.Type = 2
+    stream.Charset = "utf-8"
+    stream.Open
+    stream.WriteText Doc.WordOpenXML
+    stream.SaveToFile tempPath
+    stream.Close
+
+    Application.AutomationSecurity = msoAutomationSecurityForceDisable
+    Set copy = Documents.Open(FileName:=tempPath, ConfirmConversions:=False, _
+                              AddToRecentFiles:=False, Visible:=False)
+    EyeCare_WriteTint copy, False
+    Application.DisplayAlerts = wdAlertsNone
+    copy.SaveAs2 FileName:=copyPath, FileFormat:=wdFormatXMLDocument, AddToRecentFiles:=False
+    message = "已导出白底副本到桌面。"
+    GoTo finish
+failed:
+    message = "导出白底副本失败。" & vbCrLf & Err.Description
+    Resume finish
+finish:
+    On Error Resume Next
+    If Not copy Is Nothing Then copy.Close wdDoNotSaveChanges
+    If Len(tempPath) > 0 Then files.DeleteFile tempPath
+    Application.DisplayAlerts = priorAlerts
+    Application.AutomationSecurity = priorSecurity
+    mExporting = False
+    Application.StatusBar = message
+End Sub
