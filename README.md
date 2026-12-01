@@ -51,6 +51,6 @@ python verify_delivery.py
 | `ThisDocument.txt` | 模板文档模块 |
 | `CustomUI14.xml` | 功能区定义 |
 
-## 许可与致谢
+## 站在巨人的肩膀上
 
 本项目基于 Kasaliya 的 [word-eye-care-addin](https://github.com/Kasaliya/word-eye-care-addin)。项目保留上游版权声明，采用 [MIT 许可证](LICENSE)发布。
