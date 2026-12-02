@@ -5,6 +5,7 @@ Private Const SECNAME As String = "Config"
 Private Const KEYNAME As String = "Enabled"
 Private Const COLOR_KEY As String = "ColorRGB"
 Private Const AUTO_OPEN_KEY As String = "AutoOpenDocx"
+Private Const PDF_TINT_KEY As String = "PdfUseTint"
 ' Word stores color values in BGR order. This is RGB(255, 242, 226) or #FFF2E2.
 Private Const DEFAULT_COLOR As Long = &HE2F2FF
 
@@ -17,6 +18,9 @@ Private mOpened As Collection
 Private mSaving As Boolean
 Private mChangedBgView As Boolean
 Private mExporting As Boolean
+Private mPdfDocument As Document
+Private mBackstageDocument As Document
+Private mLeavingBackstage As Boolean
 
 Public Property Get EyeCare_IsOn() As Boolean
     EyeCare_IsOn = (GetSetting(APPNAME, SECNAME, KEYNAME, "1") = "1")
@@ -123,6 +127,23 @@ End Function
 
 Public Sub EyeCare_GetAutoOpen(control As Object, ByRef returnValue As Variant)
     returnValue = EyeCare_AutoOpenEnabled
+End Sub
+
+Public Function EyeCare_PdfTintEnabled() As Boolean
+    EyeCare_PdfTintEnabled = (GetSetting(APPNAME, SECNAME, PDF_TINT_KEY, "0") = "1")
+End Function
+
+Public Sub EyeCare_GetPdfTint(control As Object, ByRef returnValue As Variant)
+    returnValue = EyeCare_PdfTintEnabled
+End Sub
+
+Public Sub EyeCare_OnPdfTint(control As Object, pressed As Boolean)
+    EyeCare_SetPdfTint pressed
+End Sub
+
+Public Sub EyeCare_SetPdfTint(ByVal enabled As Boolean)
+    SaveSetting APPNAME, SECNAME, PDF_TINT_KEY, IIf(enabled, "1", "0")
+    If Not mRibbon Is Nothing Then mRibbon.InvalidateControl "EyeCarePdfTint"
 End Sub
 
 Public Sub EyeCare_OnAutoOpen(control As Object, pressed As Boolean)
@@ -244,6 +265,7 @@ Public Sub EyeCare_Apply(ByVal Doc As Document)
     Dim tint As EyeCareTint
 
     If mApp Is Nothing Or mExporting Then Exit Sub
+    If Doc Is mPdfDocument Then Exit Sub
     If Not EyeCare_IsOn Then Exit Sub
     On Error GoTo unavailable
     If Doc.ReadOnly Then Exit Sub
@@ -368,16 +390,137 @@ Public Sub FileSaveAs()
     EyeCare_SaveCommand True
 End Sub
 
-Private Sub EyeCare_SaveCommand(ByVal saveAs As Boolean)
+Public Sub EyeCare_OnPublishCommand(control As IRibbonControl, ByRef cancelDefault As Variant)
+    If Not mPdfDocument Is Nothing Then
+        ' The nested ExecuteMso dispatch must reach Word's original PDF/XPS publisher.
+        cancelDefault = False
+        Exit Sub
+    End If
+    cancelDefault = True
+    EyeCare_OnExportPdf control
+End Sub
+
+Public Sub EyeCare_OnExportPdf(control As Object)
+    On Error GoTo failed
+    If Application.Documents.Count > 0 Then EyeCare_Output ActiveDocument, Nothing, vbNullString
+    Exit Sub
+failed:
+    If Err.Number <> 102 Then MsgBox Err.Description, vbExclamation, "导出 PDF"
+End Sub
+
+Public Sub EyeCare_BackstageShow(context As Object)
+    Set mBackstageDocument = Nothing
+    If Application.Documents.Count > 0 Then Set mBackstageDocument = ActiveDocument
+    mLeavingBackstage = False
+End Sub
+
+Public Sub EyeCare_BackstageHide(context As Object)
+    If mBackstageDocument Is Nothing Then Exit Sub
+    ' Browse can raise BeforeSave just after Backstage closes but before Word becomes idle.
+    mLeavingBackstage = True
+    EyeCare_ScheduleRestore 0
+End Sub
+
+' Automation callers use the same PDF background policy as the Ribbon commands.
+Public Function EyeCare_ExportPdfTo(ByVal outputPath As String) As Boolean
+    On Error GoTo failed
+    If LCase$(Right$(outputPath, 4)) <> ".pdf" Then Err.Raise vbObjectError + 102, "EyeCare", "目标文件名应以 .pdf 结尾。"
+    EyeCare_Output ActiveDocument, Nothing, outputPath
+    EyeCare_ExportPdfTo = True
+    Application.StatusBar = "PDF 已导出。"
+    Exit Function
+failed:
+    Application.StatusBar = "PDF 导出失败。" & Err.Description
+End Function
+
+Private Sub EyeCare_Output(ByVal Doc As Document, ByVal dlg As Object, ByVal outputPath As String)
+    Dim owned As Long
+    Dim tint As EyeCareTint
+    Dim wasSaved As Boolean, redraw As Boolean, restoreFill As Boolean
+    Dim hadTint As Boolean, originalColor As Long, useTint As Boolean
+    Dim executeSave As Boolean
+    Dim failure As Long, reason As String
+
+    EyeCare_Start
+    If Not mPdfDocument Is Nothing Then Err.Raise vbObjectError + 101, "EyeCare", "Word 正在导出 PDF。"
+    wasSaved = Doc.Saved
+    redraw = Application.ScreenUpdating
+    Set mPdfDocument = Doc
+    On Error GoTo failed
+    owned = EyeCare_TintIndex(Doc)
+    If owned <> 0 And EyeCare_IsOn Then
+        Set tint = mColored(owned)
+        useTint = EyeCare_PdfTintEnabled
+        If Not useTint Then hadTint = EyeCare_HasTint(Doc, tint)
+        If hadTint Then
+            originalColor = Doc.Background.Fill.ForeColor.RGB
+            restoreFill = True
+            Application.ScreenUpdating = False
+            EyeCare_WriteTint Doc, False
+        ElseIf useTint And EyeCare_IndexOf(mPending, Doc) <> 0 Then
+            ' A just-saved document can still be waiting for its screen tint to return.
+            If Doc.Background.Fill.Visible = msoFalse Then
+                Do While Application.BackgroundSavingStatus > 0
+                    DoEvents
+                Loop
+                restoreFill = True
+                Application.ScreenUpdating = False
+                EyeCare_WriteTint Doc, True, mColor
+            End If
+        End If
+    End If
+    If Doc.Saved <> wasSaved Then Doc.Saved = wasSaved
+    If Len(outputPath) > 0 Then
+        Doc.ExportAsFixedFormat OutputFileName:=outputPath, ExportFormat:=wdExportFormatPDF, _
+                                OpenAfterExport:=False, Range:=wdExportAllDocument
+    ElseIf dlg Is Nothing Then
+        Application.CommandBars.ExecuteMso "FileSaveAsPdfOrXps"
+    ElseIf dlg.Display = -1 Then
+        ' On Windows, Word can publish a PDF inside Display and return -2.
+        ' For a deferred action, keep PDF options in scope and execute editable saves afterward.
+        If dlg.Format = wdFormatPDF Then
+            dlg.Execute
+        Else
+            executeSave = True
+        End If
+    End If
+    GoTo finish
+failed:
+    failure = Err.Number
+    reason = Err.Description
+    Resume finish
+finish:
+    On Error Resume Next
+    Err.Clear
+    If restoreFill Then EyeCare_WriteTint Doc, hadTint, originalColor
+    If failure = 0 Then
+        failure = Err.Number
+        reason = Err.Description
+    End If
+    Set mPdfDocument = Nothing
+    If Doc.Saved <> wasSaved Then Doc.Saved = wasSaved
+    Application.ScreenUpdating = redraw
+    On Error GoTo 0
+    If failure <> 0 Then Err.Raise failure, "EyeCare", reason
+    If executeSave Then EyeCare_SaveCommand False, dlg
+End Sub
+
+Private Sub EyeCare_SaveCommand(ByVal saveAs As Boolean, Optional ByVal dlg As Object)
     Dim Doc As Document
     Dim priorBackgroundSave As Boolean
     Dim priorScreenUpdating As Boolean
     Dim errorNumber As Long
     Dim errorText As String
+    Dim cancelSave As Boolean
 
     On Error GoTo failed
-    If Not mApp Is Nothing And Application.Documents.Count > 0 Then
-        Set Doc = ActiveDocument
+    If Application.Documents.Count = 0 Then Exit Sub
+    Set Doc = ActiveDocument
+    If dlg Is Nothing And (saveAs Or Len(Doc.Path) = 0) Then
+        EyeCare_Output Doc, Dialogs(wdDialogFileSaveAs), vbNullString
+        Exit Sub
+    End If
+    If Not mApp Is Nothing Then
         If EyeCare_TintIndex(Doc) <> 0 And EyeCare_IsOn Then
             priorBackgroundSave = Options.BackgroundSave
             priorScreenUpdating = Application.ScreenUpdating
@@ -387,10 +530,12 @@ Private Sub EyeCare_SaveCommand(ByVal saveAs As Boolean)
         End If
     End If
 
-    If saveAs Then
-        Dialogs(wdDialogFileSaveAs).Show
-    Else
+    If dlg Is Nothing Then
         WordBasic.FileSave
+    Else
+        ' Browse can start this save inside BeforeSave, where Word suppresses nested events.
+        EyeCare_BeforeSave Doc, cancelSave
+        If Not cancelSave Then dlg.Execute
     End If
     GoTo finish
 failed:
@@ -413,13 +558,14 @@ finish:
     End If
 End Sub
 
-Public Sub EyeCare_BeforeSave(ByVal Doc As Document, ByRef Cancel As Boolean)
+Public Sub EyeCare_BeforeSave(ByVal Doc As Document, ByRef Cancel As Boolean, Optional ByVal SaveAsUI As Boolean = False)
     Dim added As Boolean
     Dim wasSaved As Boolean
     Dim owned As Long
     Dim tint As EyeCareTint
 
     If Cancel Or mExporting Then Exit Sub
+    If Doc Is mPdfDocument Then Exit Sub
     On Error GoTo failed
     owned = EyeCare_TintIndex(Doc)
     If owned = 0 Then Exit Sub
@@ -427,6 +573,14 @@ Public Sub EyeCare_BeforeSave(ByVal Doc As Document, ByRef Cancel As Boolean)
     wasSaved = Doc.Saved
     If Not EyeCare_HasTint(Doc, tint) Then
         If Doc.Saved <> wasSaved Then Doc.Saved = wasSaved
+        Exit Sub
+    End If
+
+    ' Backstage Browse raises BeforeSave before the user has chosen the output format.
+    If SaveAsUI And Not mSaving And Doc Is mBackstageDocument Then
+        If Doc.Saved <> wasSaved Then Doc.Saved = wasSaved
+        Cancel = True
+        EyeCare_SaveCommand True
         Exit Sub
     End If
 
@@ -448,9 +602,13 @@ Private Sub EyeCare_ScheduleRestore(ByVal seconds As Long)
 End Sub
 
 Public Sub EyeCare_RestoreDocumentTint()
+    If mLeavingBackstage Then
+        Set mBackstageDocument = Nothing
+        mLeavingBackstage = False
+    End If
     If mPending Is Nothing Then Exit Sub
     If mPending.Count = 0 Then Exit Sub
-    If mSaving Or Application.BackgroundSavingStatus > 0 Then
+    If mSaving Or Not mPdfDocument Is Nothing Or Application.BackgroundSavingStatus > 0 Then
         EyeCare_ScheduleRestore 1
     Else
         EyeCare_RestorePending

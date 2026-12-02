@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <customUI xmlns="http://schemas.microsoft.com/office/2009/07/customui" onLoad="EyeCare_Init">
+  <commands>
+    <command idMso="FileSaveAsPdfOrXps" onAction="EyeCare_OnPublishCommand"/>
+  </commands>
   <ribbon>
     <tabs>
       <tab id="EyeCareTab" label="护眼模式" keytip="Y" insertAfterMso="TabView">
@@ -11,7 +14,12 @@
           <editBox id="EyeCareRGB" label="护眼颜色" keytip="R" sizeString="255, 255, 255" getText="EyeCare_GetColorText" onChange="EyeCare_OnColorChange" screentip="自定义护眼颜色" supertip="输入六位十六进制颜色（#FFF2E2）或三个 0–255 的 RGB 整数（255, 242, 226），然后按 Enter。"/>
           <checkBox id="EyeCareAutoOpen" label="打开 DOCX 时自动开启" keytip="A" getPressed="EyeCare_GetAutoOpen" onAction="EyeCare_OnAutoOpen" screentip="打开 DOCX 时自动开启护眼模式" supertip="勾选后会开启当前 DOCX 的护眼模式。之后每次打开 DOCX 时，护眼模式都会自动开启。"/>
         </group>
+        <group id="EyeCarePdfGroup" label="PDF 导出">
+          <button id="EyeCarePdf" label="导出 PDF" keytip="P" onAction="EyeCare_OnExportPdf" imageMso="FileSaveAsPdfOrXps" screentip="导出当前文档为 PDF" supertip="使用 Word 的导出对话框选择位置、页码范围和 PDF 选项。"/>
+          <checkBox id="EyeCarePdfTint" label="PDF 使用护眼色" keytip="B" getPressed="EyeCare_GetPdfTint" onAction="EyeCare_OnPdfTint" screentip="导出 PDF 时保留临时护眼色" supertip="默认关闭。勾选后，当前显示护眼色的页面在导出的 PDF 中也使用该颜色。文档自带的背景按原样导出。"/>
+        </group>
       </tab>
     </tabs>
   </ribbon>
+  <backstage onShow="EyeCare_BackstageShow" onHide="EyeCare_BackstageHide"/>
 </customUI>

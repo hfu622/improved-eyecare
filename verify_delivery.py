@@ -10,9 +10,10 @@ import win32com.client
 
 import test_keys
 import test_main
+import test_pdf
 
 CONFIG = r"Software\VB and VBA Program Settings\EyeCare\Config"
-DEFAULTS = {"Enabled": "1", "ColorRGB": "255, 242, 226", "AutoOpenDocx": "0"}
+DEFAULTS = {"Enabled": "1", "ColorRGB": "255, 242, 226", "AutoOpenDocx": "0", "PdfUseTint": None}
 
 
 def main(template=None, config=CONFIG):
@@ -33,7 +34,11 @@ def main(template=None, config=CONFIG):
                 original[name] = None
         try:
             for name, value in DEFAULTS.items():
-                winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
+                if value is None:
+                    if original[name] is not None:
+                        winreg.DeleteValue(key, name)
+                else:
+                    winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
             with tempfile.TemporaryDirectory(prefix="eyecare-verify-") as temp:
                 # A different template name also keeps OnTime separate from the Startup copy.
                 test_template = Path(temp) / "EyeCareVerification.dotm"
@@ -59,6 +64,7 @@ def main(template=None, config=CONFIG):
                     word.Run("EyeCare_SetAutoOpen", False)
                     word.Run("EyeCare_SetRGB", "#FFF2E2")
                     test_main.run(word, Path(temp))
+                    test_pdf.run(word, Path(temp))
                     if not args.skip_keys:
                         test_keys.run(word, Path(temp))
                 finally:

@@ -9,6 +9,8 @@ import win32gui
 import win32process
 import win32ui
 
+import test_pdf
+
 from test_main import (
     DOCX, EYE_COLOR, NO_SAVE, check, is_tinted, package_background, package_text, wait_for,
 )
@@ -144,8 +146,109 @@ def check_caret(word):
         doc.Close(NO_SAVE)
 
 
+def dialog_windows(pid):
+    handles = []
+    def collect(hwnd, _):
+        if (win32gui.IsWindowVisible(hwnd) and win32process.GetWindowThreadProcessId(hwnd)[1] == pid
+                and (win32gui.GetClassName(hwnd) == "#32770"
+                     or win32gui.GetClassName(hwnd).startswith("bosa_sdm"))):
+            handles.append(hwnd)
+        return True
+    win32gui.EnumWindows(collect, None)
+    return handles
+
+
+def filename_field(dialog, children):
+    edits = []
+    for child in children:
+        if win32gui.GetClassName(child) != "Edit" or not win32gui.IsWindowVisible(child):
+            continue
+        edits.append(child)
+        parent = child
+        while parent and parent != dialog:
+            # The common file dialog uses these IDs for its file name controls.
+            if win32gui.GetDlgCtrlID(parent) in (1148, 1152):
+                return child
+            parent = win32gui.GetParent(parent)
+    return edits[0] if len(edits) == 1 else None
+
+
+def drive_pdf_dialog(pid, path, finished, errors):
+    def send(hwnd, msg, wparam=0, lparam=0):
+        return win32gui.SendMessageTimeout(hwnd, msg, wparam, lparam, win32con.SMTO_ABORTIFHUNG, 2000)[1]
+
+    try:
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            dialogs = dialog_windows(pid)
+            if dialogs:
+                dialog = dialogs[0]
+                children = []
+                win32gui.EnumChildWindows(dialog, lambda h, _: children.append(h) or True, None)
+                edit = filename_field(dialog, children)
+                if edit:
+                    break
+            time.sleep(0.05)
+        else:
+            raise RuntimeError("Word did not open the expected Save As dialog")
+
+        for child in children:
+            if win32gui.GetClassName(child) == "Button":
+                label = win32gui.GetWindowText(child).casefold()
+                if ("打开" in label or "open" in label) and send(child, win32con.BM_GETCHECK) == 1:
+                    send(child, win32con.BM_CLICK)
+        # Target the private dialog rather than typing into the foreground application.
+        target = str(path.resolve())
+        send(edit, win32con.EM_SETSEL, 0, -1)
+        for char in target:
+            send(edit, win32con.WM_CHAR, ord(char))
+        value = ctypes.create_unicode_buffer(len(target) + 1)
+        send(edit, win32con.WM_GETTEXT, len(value), ctypes.addressof(value))
+        if value.value != target:
+            raise RuntimeError("The native file name field did not accept the test path")
+        win32gui.PostMessage(dialog, win32con.WM_COMMAND, win32con.IDOK, 0)
+        if not wait_for(lambda: finished.is_set() and path.is_file() and not dialog_windows(pid), 15):
+            raise RuntimeError("PDF publishing did not complete or Word displayed a warning")
+    except Exception as error:
+        errors.append(error)
+        for dialog in dialog_windows(pid):
+            win32gui.PostMessage(dialog, win32con.WM_CLOSE, 0, 0)
+
+
+def check_native_pdf_command(word, work):
+    doc = word.Documents.Add()
+    previous = word.Run("EyeCare_PdfTintEnabled")
+    try:
+        test_pdf.fill_document(doc)
+        doc.SaveAs2(str(work / "native-pdf-source.docx"), DOCX)
+        assert wait_for(lambda: is_tinted(doc))
+        pid = win32process.GetWindowThreadProcessId(doc.ActiveWindow.Hwnd)[1]
+        for tint in (False, True):
+            word.Run("EyeCare_SetPdfTint", tint)
+            path = work / f"native-command-{int(tint)}.pdf"
+            errors = []
+            finished = Event()
+            driver = Thread(target=drive_pdf_dialog, args=(pid, path, finished, errors), daemon=True)
+            driver.start()
+            try:
+                word.CommandBars.ExecuteMso("FileSaveAsPdfOrXps")
+            finally:
+                finished.set()
+                driver.join(35)
+            if errors:
+                raise errors[0]
+            assert not driver.is_alive()
+            test_pdf.inspect_pdf(path, expected=test_pdf.CREAM if tint else test_pdf.WHITE)
+            check(f"Word native PDF command exported three pages with the selected background (tint={tint})",
+                  doc.Saved and is_tinted(doc))
+    finally:
+        word.Run("EyeCare_SetPdfTint", bool(previous))
+        doc.Close(NO_SAVE)
+
+
 def run(word, work):
     check_caret(word)
+    check_native_pdf_command(word, work)
     path = work / "shortcuts.docx"
     doc = word.Documents.Add()
     hwnd = doc.ActiveWindow.Hwnd
